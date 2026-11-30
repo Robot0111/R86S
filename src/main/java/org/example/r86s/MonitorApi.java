@@ -59,7 +59,7 @@ final class MonitorApi {
             boolean detail = path.startsWith(EVENTS + "/")
                     && HistoryData.EVENT_ID.matcher(path.substring(EVENTS.length() + 1)).matches();
             if (!detail && !Set.of(VERSION + "status", VERSION + "metrics", EVENTS, NETWORK, TRAFFIC, BANDWIDTH,
-                    CLIENT_TRAFFIC, AWS_USAGE).contains(path)) {
+                    CLIENT_TRAFFIC, AWS_USAGE, VERSION + "system").contains(path)) {
                 error(exchange, 404, "not_found");
                 return;
             }
@@ -74,6 +74,8 @@ final class MonitorApi {
                     respond(exchange, 200, status.read());
                 } else if (path.equals(NETWORK)) {
                     respond(exchange, 200, status.network());
+                } else if (path.equals(VERSION + "system")) {
+                    if (authorizeTraffic(exchange)) respond(exchange, 200, status.systemStatus());
                 } else if (path.equals(BANDWIDTH)) {
                     bandwidth(exchange, query(exchange, Set.of("interface")));
                 } else if ((path.equals(CLIENT_TRAFFIC) || path.equals(AWS_USAGE))

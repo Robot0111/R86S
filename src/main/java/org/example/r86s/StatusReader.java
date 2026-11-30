@@ -46,6 +46,20 @@ final class StatusReader {
         return NetworkData.status(sampling(sample), sample.data());
     }
 
+    JsonNode systemStatus() {
+        Snapshot sample = readFile("latest-sample.json");
+        Snapshot upload = readFile("latest-upload.json");
+        var current = sampling(sample);
+        var result = json.createObjectNode();
+        result.put("sampledAt", current.sampledAt()).put("state", current.state());
+        if (sample.data() != null) {
+            result.set("ipv6", sample.data().path("public_ipv6"));
+            result.set("applications", sample.data().path("applications"));
+        }
+        if (upload.data() != null) result.set("ddns", upload.data().path("ddns"));
+        return result;
+    }
+
     JsonNode bandwidth(String name) {
         Snapshot snapshot = readFile("latest-bandwidth.json");
         if (snapshot.error() != null) {
