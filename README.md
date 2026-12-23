@@ -71,6 +71,33 @@ ORDER BY imported_ms DESC FETCH FIRST 5 ROWS ONLY;
 
 五分钟窗口缺少采集样本时返回 `null`，有采集样本且筛选后没有流量时返回 `0`。质量字段报告有数据、有部分数据的样本数和缺测窗口数。设备列表最多 1,000 项，目的地摘要最多 250 项，列表限制在质量字段中标记。汇总总量始终包含符合当前筛选条件的所有有效记录。
 
+## 日语词库接口
+
+ja 日语词库应用通过 `/api/v1/ja/` 读写 `BLOG` 账号下的 `JA_WORD` 和 `JA_PRACTICE`，手机端不需要 Oracle 驱动和数据库密码。表由 ja 工程的建表脚本创建，[sql/oracle-ja-schema.sql](sql/oracle-ja-schema.sql) 是同一份副本，供集成测试使用。表已存在时不用再执行。
+
+所有 ja 接口都要求 `Authorization: Bearer <token>`，令牌与设备流量接口相同。
+
+| 路径 | 说明 |
+| --- | --- |
+| `GET /api/v1/ja/words` | `query`、`pos`、`offset`。按词条 ID 倒序返回 `items`，每页 100 条。`query` 匹配写法、假名和释义 |
+| `POST /api/v1/ja/words` | 新增词条，提交 `term`、`reading`、`pos`、`meaning`，可选 `example`。动词需要 `verbClass`，其他词性不填。返回 `201` 和带 `id` 的词条 |
+| `PUT /api/v1/ja/words/{id}` | 修改词条，字段同新增 |
+| `DELETE /api/v1/ja/words/{id}` | 删除词条和它的作答记录，返回 `204` |
+| `POST /api/v1/ja/words/{id}/practice` | 记录一次核对，提交 `requestId`（UUID）和 `attempts`，每项含 `form`、`answer`、`expected`、`correct`。同一 `requestId` 重发同样的答案只记一次，返回 `204` |
+| `GET /api/v1/ja/stats` | 已收录、已掌握、待复习、作答数和答对数 |
+| `GET /api/v1/ja/reviews` | 到期的变形，最多 100 项，每项含词条和 `form` |
+
+`pos` 取 `VERB`、`NOUN`、`I_ADJECTIVE`、`NA_ADJECTIVE`、`ADVERB`、`OTHER`。`verbClass` 取 `GODAN`、`ICHIDAN`、`IRREGULAR`。文本会去掉首尾空白并按 NFC 规范化。
+
+| 状态 | 含义 |
+| --- | --- |
+| `400 invalid_request` | 字段缺失、超长或取值无效，`message` 给出原因 |
+| `404 word_not_found` | 词条不存在 |
+| `409 word_conflict` | 同写法、读音和词性的词条已收录 |
+| `409 practice_conflict` | 同一 `requestId` 已用于另一份答案 |
+| `503 ja_schema_missing` | 数据库里没有 ja 的表 |
+| `503 ja_unavailable` | 数据库暂时不可用 |
+
 ## 更新 Vigil 所用的指标
 
 发布新镜像后，在 OpenWrt 上更新 `r86s-monitor-api`。现有 Oracle 表可继续使用。历史窗口从已保存的样本 JSON 取 1 分钟负载峰值 `load1Max` 和 Swap 已用峰值 `swapUsedMaxBytes`。只在对应样本包含原始值时返回统计，未配置 Swap 且读到零值时返回 0。
@@ -84,5 +111,8 @@ cp -p /usr/libexec/r86s-monitor/monitor.py /usr/libexec/r86s-monitor/monitor.py.
 cp /tmp/monitor.py /usr/libexec/r86s-monitor/monitor.py
 /etc/init.d/r86s-monitor restart
 ```
-
+以后要换令牌：在路由器上生成一个新的覆盖这个文件，比如：
+```shell
+head -c 48 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' > /fourT/openwrt-monitor/state/client-traffic.token
+```
 采集器默认测量 `/fourT/oracle/oradata` 和 `/fourT/openwrt-monitor`。路径不同可以在原有 `/etc/r86s-monitor/config.json` 配置 `directory_paths` 数组。采集器启动时安排一次测量，之后每 15 分钟在后台运行一次，单个目录最长等待 10 秒。结果会在下一次状态采样中发布。暂时无法测量时保留最后一次成功值和时间。

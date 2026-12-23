@@ -42,16 +42,22 @@ final class MonitorApi {
     private final ObjectMapper json;
     private final StatusReader status;
     private final HistoryStore store;
+    private final JaApi ja;
 
     MonitorApi(ObjectMapper json, StatusReader status, HistoryStore store) {
         this.json = json;
         this.status = status;
         this.store = store;
+        this.ja = new JaApi(json, status, store == null ? null : store.ja());
     }
 
     void handle(HttpExchange exchange) throws IOException {
         try (exchange) {
             String path = exchange.getRequestURI().getRawPath();
+            if (JaApi.handles(path)) {
+                ja.handle(exchange, path);
+                return;
+            }
             if (path.equals(TRAFFIC_RULES) || path.startsWith(TRAFFIC_RULES + "/")) {
                 trafficRules(exchange, path);
                 return;
@@ -333,7 +339,7 @@ final class MonitorApi {
         }
     }
 
-    private static Map<String, String> query(HttpExchange exchange, Set<String> allowed) {
+    static Map<String, String> query(HttpExchange exchange, Set<String> allowed) {
         Map<String, String> query = new HashMap<>();
         String raw = exchange.getRequestURI().getRawQuery();
         if (raw == null || raw.isEmpty()) {

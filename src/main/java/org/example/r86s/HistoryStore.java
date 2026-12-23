@@ -79,6 +79,7 @@ final class HistoryStore {
     private final String windowsSql;
     private final Path state;
     private final TrafficRuleStore trafficRules;
+    private final JaStore ja;
 
     HistoryStore(AppConfig.Database database, String host, ObjectMapper json) {
         this(database, host, json, (Path) null);
@@ -99,11 +100,16 @@ final class HistoryStore {
         this.json = json;
         this.state = state;
         this.trafficRules = new TrafficRuleStore(database, host);
+        this.ja = new JaStore(database);
         this.windowsSql = WINDOWS.formatted(jsonNumberClause);
     }
 
     Connection connect() throws SQLException {
         return database.connect();
+    }
+
+    JaStore ja() {
+        return ja;
     }
 
     TrafficRuleStore trafficRules() {
