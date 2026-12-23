@@ -20,8 +20,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -30,6 +32,7 @@ import java.util.stream.Stream;
 final class DailyFileCleanup {
     private static final System.Logger LOG = System.getLogger(DailyFileCleanup.class.getName());
     private static final int IDS_PER_QUERY = 500;
+    private static final Pattern BATCH_DAY = Pattern.compile("r86s-([0-9]{8})T.*");
 
     private final Path root;
     private final String host;
@@ -46,20 +49,51 @@ final class DailyFileCleanup {
     void prune(Connection connection, Instant now) throws SQLException {
         LocalDate today = now.atOffset(ZoneOffset.UTC).toLocalDate();
         Instant lastWriteCutoff = now.minus(Duration.ofDays(1));
-        pruneDirectory(connection, root.resolve("raw"), false, today, lastWriteCutoff);
-        pruneDirectory(connection, root.resolve("metrics"), true, today, lastWriteCutoff);
+        Set<LocalDate> unconfirmed;
+        try {
+            unconfirmed = unconfirmedDays();
+        } catch (IOException e) {
+            LOG.log(System.Logger.Level.WARNING, "Cannot inspect pending batches", e);
+            return;
+        }
+        pruneDirectory(connection, root.resolve("raw"), false, today, lastWriteCutoff, unconfirmed);
+        pruneDirectory(connection, root.resolve("metrics"), true, today, lastWriteCutoff, unconfirmed);
     }
 
-    private void pruneDirectory(Connection connection, Path directory, boolean metrics, LocalDate today, Instant cutoff)
-            throws SQLException {
+    /** UTC days with events that may still be in a batch waiting for AWS or Oracle. */
+    private Set<LocalDate> unconfirmedDays() throws IOException {
+        Set<LocalDate> days = new HashSet<>();
+        for (String part : List.of("building", "ready", "sent")) {
+            try (Stream<Path> batches = Files.list(root.resolve("batches").resolve(part))) {
+                for (Path batch : batches.toList()) {
+                    var name = BATCH_DAY.matcher(batch.getFileName().toString());
+                    if (name.matches()) {
+                        LocalDate created = LocalDate.parse(name.group(1), DateTimeFormatter.BASIC_ISO_DATE);
+                        days.add(created);
+                        // The collector seals a batch after about five minutes, which can be past midnight.
+                        days.add(created.plusDays(1));
+                    }
+                }
+            } catch (NoSuchFileException ignored) {
+                // The collector creates these directories on its first start.
+            } catch (DateTimeParseException e) {
+                throw new IOException("Unexpected batch name", e);
+            }
+        }
+        return days;
+    }
+
+    private void pruneDirectory(Connection connection, Path directory, boolean metrics, LocalDate today, Instant cutoff,
+                                Set<LocalDate> unconfirmed) throws SQLException {
         try (Stream<Path> days = Files.list(directory)) {
             for (Path day : days.filter(path -> closedDay(path, today)).toList()) {
+                boolean confirmed = !unconfirmed.contains(LocalDate.parse(day.getFileName().toString()));
                 try (Stream<Path> files = Files.list(day)) {
                     for (Path file : files.filter(path -> candidate(path, metrics)).toList()) {
                         if (Thread.currentThread().isInterrupted()) {
                             return;
                         }
-                        pruneFile(connection, file, metrics, cutoff);
+                        pruneFile(connection, file, metrics, cutoff, confirmed);
                     }
                 } catch (NoSuchFileException ignored) {
                     // The collector's retention pass removed the directory first.
@@ -89,11 +123,12 @@ final class DailyFileCleanup {
                 && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS);
     }
 
-    private void pruneFile(Connection connection, Path file, boolean metrics, Instant cutoff) throws SQLException {
+    private void pruneFile(Connection connection, Path file, boolean metrics, Instant cutoff, boolean confirmed)
+            throws SQLException {
         try {
             var before = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (!before.isRegularFile() || before.lastModifiedTime().toInstant().isAfter(cutoff)
-                    || !completeLastLine(file, before.size()) || !allRecorded(connection, file, metrics)) {
+                    || !completeLastLine(file, before.size()) || !allRecorded(connection, file, metrics, confirmed)) {
                 return;
             }
             var after = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -103,7 +138,7 @@ final class DailyFileCleanup {
             }
         } catch (NoSuchFileException ignored) {
             // A separate retention pass removed the file.
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             LOG.log(System.Logger.Level.WARNING, "Keeping local file " + root.relativize(file), e);
         }
     }
@@ -118,7 +153,8 @@ final class DailyFileCleanup {
         }
     }
 
-    private boolean allRecorded(Connection connection, Path file, boolean metrics) throws IOException, SQLException {
+    private boolean allRecorded(Connection connection, Path file, boolean metrics, boolean confirmed)
+            throws IOException, SQLException {
         String key = metrics ? "sample_id" : "event_id";
         Pattern format = metrics ? HistoryData.SAMPLE_ID : HistoryData.EVENT_ID;
         Set<String> ids = new HashSet<>();
@@ -132,6 +168,13 @@ final class DailyFileCleanup {
                 String id = row.path(key).asText();
                 if (!format.matcher(id).matches()) {
                     return false;
+                }
+                if (!metrics && !HistoryData.event(row).stored()) {
+                    // Oracle has no row for this event, so rely on the day's batches having been imported.
+                    if (!confirmed) {
+                        return false;
+                    }
+                    continue;
                 }
                 ids.add(id);
                 if (ids.size() == IDS_PER_QUERY) {

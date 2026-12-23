@@ -112,12 +112,13 @@ final class HistoryImporter {
                         continue;
                     }
                     long parsedAt = System.nanoTime();
-                    store.writeBatch(connection, batch);
+                    int storedEvents = store.writeBatch(connection, batch);
                     long committedAt = System.nanoTime();
                     importedThisPoll++;
                     LOG.log(System.Logger.Level.INFO,
-                            "Imported AWS batch {0}: {1} events, {2} samples, verify {3} ms, parse {4} ms, Oracle {5} ms",
-                            id, batch.events().size(), batch.metrics().size(),
+                            "Imported AWS batch {0}: {1} events ({2} stored), {3} samples, "
+                                    + "verify {4} ms, parse {5} ms, Oracle {6} ms",
+                            id, batch.events().size(), storedEvents, batch.metrics().size(),
                             TimeUnit.NANOSECONDS.toMillis(verifiedAt - startedAt),
                             TimeUnit.NANOSECONDS.toMillis(parsedAt - verifiedAt),
                             TimeUnit.NANOSECONDS.toMillis(committedAt - parsedAt));

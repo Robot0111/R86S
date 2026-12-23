@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.math.BigDecimal;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -63,27 +62,15 @@ public class HistoryIntegrationTest {
         Files.createDirectories(root.resolve("batches/sent"));
         String url = "jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=Oracle;DB_CLOSE_DELAY=-1";
         database = new AppConfig.Database(url, "sa", "");
-        store = new HistoryStore(database, "r86s", JSON, root.resolve("state"), "");
+        store = new HistoryStore(database, "r86s", JSON, root.resolve("state"));
         time = Instant.now().minus(Duration.ofDays(2)).truncatedTo(java.time.temporal.ChronoUnit.MINUTES).plusSeconds(15);
         try (var connection = database.connect(); var statement = connection.createStatement()) {
-            statement.execute("CREATE ALIAS JSON_VALUE FOR 'org.example.r86s.HistoryIntegrationTest.jsonNumber'");
-            for (String filename : List.of("sql/oracle-schema.sql", "sql/oracle-traffic-rules.sql")) {
+            for (String filename : List.of("sql/oracle-schema-v2.sql", "sql/oracle-traffic-rules.sql")) {
                 for (String command : Files.readString(Path.of(filename)).split(";")) {
                     if (!command.isBlank()) statement.execute(command);
                 }
             }
         }
-    }
-
-    public static BigDecimal jsonNumber(String document, String path) throws IOException {
-        JsonNode row = JSON.readTree(document);
-        JsonNode value = switch (path) {
-            case "$.load[0]" -> row.path("load").path(0);
-            case "$.memory.SwapTotal" -> row.path("memory").path("SwapTotal");
-            case "$.memory.SwapFree" -> row.path("memory").path("SwapFree");
-            default -> throw new IllegalArgumentException("Unexpected JSON path: " + path);
-        };
-        return value.isNumber() ? value.decimalValue() : null;
     }
 
     @Test
@@ -115,9 +102,9 @@ public class HistoryIntegrationTest {
         assertTrue(Files.exists(active));
         assertTrue(Files.exists(orphan));
         assertTrue(Files.exists(partial));
-        assertEquals(2, rows("r86s_ingest_batch"));
-        assertEquals(3, rows("r86s_event"));
-        assertEquals(1, rows("r86s_metric_sample"));
+        assertEquals(2, rows("r86s_batch"));
+        assertEquals(3, rows("r86s_log_event"));
+        assertEquals(1, rows("r86s_sample"));
 
         long from = HistoryData.windowStart(time.toEpochMilli());
         long to = from + 2 * HistoryData.WINDOW_MS;
@@ -157,9 +144,9 @@ public class HistoryIntegrationTest {
         importer(true).importOnce();
 
         assertFalse(Files.exists(archive));
-        assertEquals(262, rows("r86s_event"));
-        assertEquals(1, rows("r86s_metric_sample"));
-        assertEquals(1, rows("r86s_ingest_batch"));
+        assertEquals(262, rows("r86s_log_event"));
+        assertEquals(1, rows("r86s_sample"));
+        assertEquals(1, rows("r86s_batch"));
         assertEquals(largeRaw, store.event(EVENT_ONE).raw());
         assertEquals("pppoe-wan link is up", store.event(EVENT_TWO).raw());
     }
@@ -169,41 +156,48 @@ public class HistoryIntegrationTest {
         Path archive = batch(FIRST, List.of(event(EVENT_ONE, "kernel", "out of memory")), List.of(sample()), true);
         Path corrupt = batch(SECOND, List.of(event(EVENT_TWO, "network", "eth2: link is down")), List.of(), true);
         Files.write(corrupt, new byte[]{1, 2, 3}, java.nio.file.StandardOpenOption.APPEND);
-        execute("ALTER TABLE r86s_ingest_batch ADD CONSTRAINT failed_batch CHECK (event_count < 0)");
+        execute("ALTER TABLE r86s_batch ADD CONSTRAINT failed_batch CHECK (event_count < 0)");
 
         assertThrows(SQLException.class, () -> importer(true).importOnce());
         assertTrue(Files.exists(archive));
-        assertEquals(0, rows("r86s_event"));
-        assertEquals(0, rows("r86s_metric_sample"));
-        assertEquals(0, rows("r86s_ingest_batch"));
+        assertEquals(0, rows("r86s_log_event"));
+        assertEquals(0, rows("r86s_sample"));
+        assertEquals(0, rows("r86s_batch"));
 
-        execute("ALTER TABLE r86s_ingest_batch DROP CONSTRAINT failed_batch");
+        execute("ALTER TABLE r86s_batch DROP CONSTRAINT failed_batch");
         importer(false).importOnce();
         assertTrue(Files.exists(archive));
         assertTrue(Files.exists(corrupt));
-        assertEquals(1, rows("r86s_ingest_batch"));
+        assertEquals(1, rows("r86s_batch"));
         importer(true).importOnce();
         assertFalse(Files.exists(archive));
         assertTrue(Files.exists(corrupt));
-        assertEquals(1, rows("r86s_event"));
+        assertEquals(1, rows("r86s_log_event"));
     }
 
     @Test
     void oracleRetentionExpiresOnlyMatchingHostData() throws Exception {
-        batch(FIRST, List.of(event(EVENT_ONE, "kernel", "out of memory")), List.of(sample()), true);
+        var sample = trafficSample(time, 1, "boot-a", "counter-a", 100, 40);
+        sample.put("client_traffic", Map.of("state", "ok", "flows", List.of(
+                clientFlow("internet", "cn", "direct", "192.168.1.2", "", "203.0.113.1", 10, 2))));
+        batch(FIRST, List.of(event(EVENT_ONE, "kernel", "out of memory")), List.of(sample), true);
         importer(false).importOnce();
         var other = new HistoryStore(database, "another-host", JSON);
         try (var connection = store.connect()) {
             connection.setAutoCommit(false);
             other.writeBatch(connection, new BatchArchive.Batch(FIRST, "a".repeat(64), time.toEpochMilli(),
-                    List.of(HistoryData.metric(JSON.valueToTree(sample()))),
+                    List.of(HistoryData.metric(JSON.valueToTree(sample))),
                     List.of(HistoryData.event(JSON.valueToTree(event(EVENT_ONE, "kernel", "out of memory"))))));
             store.expireHistory(connection, time.plusSeconds(2).toEpochMilli());
+            assertNull(store.event(EVENT_ONE));
+            assertNotNull(other.event(EVENT_ONE));
+            assertEquals(1, rows("r86s_batch"));
+            assertEquals(1, rows("r86s_sample"));
+            assertEquals(1, rows("r86s_if_counter"));
+            assertEquals(2, rows("r86s_flow"));
+            store.expireHistory(connection, time.plus(Duration.ofMinutes(5)).toEpochMilli());
+            assertEquals(1, rows("r86s_flow"));
         }
-        assertNull(store.event(EVENT_ONE));
-        assertNotNull(other.event(EVENT_ONE));
-        assertEquals(1, rows("r86s_ingest_batch"));
-        assertEquals(1, rows("r86s_metric_sample"));
     }
 
     @Test
@@ -324,6 +318,186 @@ public class HistoryIntegrationTest {
     }
 
     @Test
+    void interfaceMissingFromOneSampleBreaksTheCounterPair() throws Exception {
+        Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
+        var missing = trafficSample(start.plusSeconds(45), 2, "boot-a", "counter-a", 0, 0);
+        missing.put("network", Map.of("eth2", Map.of("operstate", "up")));
+        batch(FIRST, List.of(), List.of(
+                trafficSample(start.plusSeconds(15), 1, "boot-a", "counter-a", 100, 40), missing,
+                trafficSample(start.plusSeconds(75), 3, "boot-a", "counter-a", 900, 700),
+                trafficSample(start.plusSeconds(105), 4, "boot-a", "counter-a", 903, 701)), true);
+        importer(false).importOnce();
+
+        var window = store.traffic(start.toEpochMilli(), start.plusSeconds(300).toEpochMilli(), "pppoe-wan").getFirst();
+        assertEquals(3, window.rxBytes());
+        assertEquals(1, window.txBytes());
+        assertEquals(1, window.sampleCount());
+    }
+
+    @Test
+    void smallDestinationsAreMergedWithoutChangingTotals() throws Exception {
+        Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
+        String mac = "10:11:12:13:14:15";
+        var first = trafficSample(start.plusSeconds(15), 1, "boot-a", "counter-a", 0, 0);
+        first.put("client_traffic", Map.of("state", "ok", "flows", List.of(
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.1", 5_000, 100),
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.2", 600, 0),
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.3", 100, 1),
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.4", 200, 2),
+                clientFlow("internet", "foreign", "proxy", "192.168.1.2", mac, "203.0.113.5", 10, 1),
+                clientFlow("internet", "cn", "direct", "192.168.1.3", "", "203.0.113.7", 20, 2),
+                clientFlow("internet", "cn", "direct", "192.168.1.3", "", "203.0.113.6", 30, 3),
+                clientFlow("internet", "cn", "direct", "192.168.1.3", "", "203.0.113.8", 10, 1))));
+        var second = trafficSample(start.plusSeconds(45), 2, "boot-a", "counter-a", 0, 0);
+        second.put("client_traffic", Map.of("state", "ok", "flows", List.of(
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.2", 600, 0),
+                clientFlow("internet", "cn", "direct", "192.168.1.2", mac, "203.0.113.3", 100, 1))));
+        batch(FIRST, List.of(), List.of(first, second), true);
+        importer(false).importOnce();
+        // 192.168.1.2: two large and one merged row, plus its only proxied one. 192.168.1.3: its largest and a merged row.
+        assertEquals(6, rows("r86s_flow"));
+
+        long from = start.toEpochMilli();
+        long to = start.plusSeconds(300).toEpochMilli();
+        var result = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of()));
+        assertEquals(6_670L, result.windows().getFirst().rxBytes());
+        assertEquals(111L, result.windows().getFirst().txBytes());
+        assertEquals(6_660L, result.totals().getFirst().rxBytes());
+        assertEquals(10L, result.awsRxBytes());
+        assertEquals(6_610L, result.devices().getFirst().rxBytes());
+        assertEquals(60L, result.devices().getLast().rxBytes());
+        assertEquals(List.of("203.0.113.1", "203.0.113.2", "203.0.113.6", "203.0.113.5"),
+                result.destinations().stream().map(ClientTraffic.Destination::ip).toList());
+        assertEquals(1_200L, result.destinations().get(1).rxBytes());
+        assertTrue(result.quality().destinationsTruncated());
+        assertEquals(6_670L, result.services().stream().mapToLong(ClientTraffic.Service::rxBytes).sum());
+
+        var quiet = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of("client", "192.168.1.3")));
+        assertEquals(60L, quiet.windows().getFirst().rxBytes());
+        assertEquals(List.of("203.0.113.6"), quiet.deviceServices().getFirst().targetIps());
+        assertTrue(quiet.deviceServices().getFirst().targetIpsTruncated());
+        assertEquals(60L, quiet.deviceServices().getFirst().rxBytes());
+        var proxied = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of("route", "proxy")));
+        assertEquals("203.0.113.5", proxied.destinations().getFirst().ip());
+        assertFalse(proxied.quality().destinationsTruncated());
+    }
+
+    @Test
+    void repeatedSamplesAddTheirTrafficOnce() throws Exception {
+        Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
+        var samples = new java.util.ArrayList<Map<String, Object>>();
+        for (int i = 1; i <= 2; i++) {
+            var sample = trafficSample(start.plusSeconds(30 * i), i, "boot-a", "counter-a", 100 * i, 10 * i);
+            sample.put("client_traffic", Map.of("state", "ok", "flows", List.of(
+                    clientFlow("internet", "cn", "direct", "192.168.1.2", "", "203.0.113.1", 1_000 * i, i))));
+            samples.add(sample);
+        }
+        batch(FIRST, List.of(), List.of(samples.getFirst(), samples.getFirst()), true);
+        batch(SECOND, List.of(), samples, true);
+        importer(false).importOnce();
+
+        long from = start.toEpochMilli();
+        long to = start.plusSeconds(300).toEpochMilli();
+        assertEquals(2, rows("r86s_batch"));
+        assertEquals(2, rows("r86s_sample"));
+        assertEquals(2, rows("r86s_if_counter"));
+        var window = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of())).windows().getFirst();
+        assertEquals(3_000L, window.rxBytes());
+        assertEquals(2, window.sampleCount());
+        assertEquals(100, store.traffic(from, to, "pppoe-wan").getFirst().rxBytes());
+    }
+
+    @Test
+    void clientTrafficCoversWholeWindowsAtTheEdgesOfTheRange() throws Exception {
+        Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
+        var samples = new java.util.ArrayList<Map<String, Object>>();
+        for (int i = 0; i < 3; i++) {
+            var sample = trafficSample(start.plusSeconds(15 + 300 * i), i, "boot-a", "counter-a", 0, 0);
+            sample.put("client_traffic", Map.of("state", "ok", "flows", List.of(
+                    clientFlow("internet", "cn", "direct", "192.168.1.2", "", "203.0.113.1", 10 + i, 1))));
+            samples.add(sample);
+        }
+        batch(FIRST, List.of(), samples, true);
+        importer(false).importOnce();
+
+        var result = store.clientTraffic(start.plusSeconds(60).toEpochMilli(), start.plusSeconds(301).toEpochMilli(),
+                ClientTraffic.Filters.from(Map.of()));
+        assertEquals(List.of(10L, 11L), result.windows().stream().map(ClientTraffic.Window::rxBytes).toList());
+        assertEquals(2, result.quality().coveredSamples());
+        assertEquals(21L, result.destinations().getFirst().rxBytes());
+        assertEquals("available", result.state());
+    }
+
+    @Test
+    void awsUsageDistinguishesCountersPartialCountersAndEstimates() throws Exception {
+        Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
+        var flows = Map.of("state", "ok", "flows", List.of(
+                clientFlow("internet", "foreign", "proxy", "192.168.1.2", "", "203.0.113.1", 7, 1),
+                clientFlow("internet", "cn", "direct", "192.168.1.2", "", "203.0.113.2", 500, 50)));
+        var counter = trafficSample(start.plusSeconds(15), 1, "boot-a", "counter-a", 0, 0);
+        counter.put("client_traffic", flows);
+        counter.put("proxy_traffic", Map.of("rx_bytes", 100, "tx_bytes", 10));
+        var partial = trafficSample(start.plusSeconds(45), 2, "boot-a", "counter-a", 0, 0);
+        partial.put("proxy_traffic", Map.of("rx_bytes", 20, "tx_bytes", 2, "partial", true));
+        var estimate = trafficSample(start.plusSeconds(75), 3, "boot-a", "counter-a", 0, 0);
+        estimate.put("client_traffic", flows);
+        estimate.put("proxy_traffic", Map.of("rx_bytes", -1, "tx_bytes", 2));
+        var unusable = trafficSample(start.plusSeconds(105), 4, "boot-a", "counter-a", 0, 0);
+        unusable.put("client_traffic", Map.of("state", "unavailable", "flows", List.of()));
+        batch(FIRST, List.of(), List.of(counter, partial, estimate, unusable), true);
+        importer(false).importOnce();
+
+        long from = start.toEpochMilli();
+        var usage = store.awsUsage(from, start.plusSeconds(300).toEpochMilli());
+        assertEquals("partial", usage.state());
+        assertEquals(127L, usage.rxBytes());
+        assertEquals(13L, usage.txBytes());
+        assertEquals(140L, usage.totalBytes());
+        assertEquals(3, usage.coveredSamples());
+        assertEquals(2, usage.partialSamples());
+        assertEquals(2, usage.counterSamples());
+        assertEquals(1, usage.estimatedSamples());
+        assertEquals("available", store.awsUsage(from, start.plusSeconds(30).toEpochMilli()).state());
+        assertEquals("partial", store.awsUsage(from - 1, start.plusSeconds(30).toEpochMilli()).state());
+        var none = store.awsUsage(start.plusSeconds(90).toEpochMilli(), start.plusSeconds(300).toEpochMilli());
+        assertEquals("unavailable", none.state());
+        assertNull(none.totalBytes());
+    }
+
+    @Test
+    void noiseStaysOutOfOracleAndItsFilesWaitForTheDaysBatches() throws Exception {
+        String keepAlive = " R86S daemon.notice ttyd[2101]: [2026/12/22 08:00:00:1234] N: lws_ss_sys_cpd: CPD already ongoing";
+        var query = sourced(event("1".repeat(64), "system", "192.168.1.2 query example.com, type 1"), "app:smartdns.log");
+        var ttyd = sourced(event("2".repeat(64), "system", keepAlive), "system");
+        batch(FIRST, List.of(query, ttyd,
+                sourced(event("3".repeat(64), "dns-dhcp", "smartdns starting"), "app:smartdns.log"),
+                sourced(event("4".repeat(64), "kernel", "Out of memory"), "app:smartdns.log.1"),
+                sourced(event("5".repeat(64), "system", " daemon.notice ttyd[2101]: N: client disconnected"), "system"),
+                sourced(event("6".repeat(64), "system", keepAlive), "app:other.log")), List.of(), true);
+        Path noise = closedRaw("system", query);
+        Path mixed = closedRaw("dns-dhcp", sourced(event("7".repeat(64), "dns-dhcp", "never archived"), "system"));
+        Files.write(mixed, jsonl(List.of(query)), java.nio.file.StandardOpenOption.APPEND);
+        Files.setLastModifiedTime(mixed, FileTime.from(time));
+        Files.createDirectories(root.resolve("batches/ready"));
+        var day = time.atOffset(ZoneOffset.UTC).toLocalDate();
+        Path pending = root.resolve("batches/ready").resolve("r86s-"
+                + day.minusDays(1).format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE) + "T235800Z-dddddddddddd.tar.gz");
+        Files.createFile(pending);
+
+        importer(true).importOnce();
+        assertEquals(4, rows("r86s_log_event"));
+        assertNull(store.event("1".repeat(64)));
+        assertNull(store.event("2".repeat(64)));
+        assertEquals(1, rows("r86s_batch WHERE event_count = 6 AND stored_event_count = 4"));
+        assertTrue(Files.exists(noise));
+
+        Files.delete(pending);
+        importer(true).importOnce();
+        assertFalse(Files.exists(noise));
+        assertTrue(Files.exists(mixed));
+    }
+
+    @Test
     void clientHostnamesLabelGroupedAddressesWithoutDefiningDeviceIdentity() throws Exception {
         Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
         String mac = "30:8a:f7:47:41:3c";
@@ -361,7 +535,7 @@ public class HistoryIntegrationTest {
     void hostingProviderFallbackAggregatesMatchingPtrWithoutChangingApplicationRules() throws Exception {
         Instant start = Instant.ofEpochMilli(HistoryData.windowStart(time.toEpochMilli()));
         String mac = "30:8a:f7:47:41:3c";
-        var first = new HashMap<>(clientFlow("internet", "cn", "direct", "192.168.2.113", mac, "49.4.46.116", 10, 1));
+        var first = new HashMap<>(clientFlow("internet", "cn", "direct", "192.168.2.113", mac, "49.4.46.116", 10_000, 1_000));
         first.put("target_name", "ECS-49-4-46-116.compute.hwclouds-dns.com.");
         first.put("target_name_source", "ptr");
         var second = new HashMap<>(first);
@@ -385,7 +559,7 @@ public class HistoryIntegrationTest {
         var grouped = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of()));
         var counts = new HashMap<String, Long>();
         grouped.services().forEach(service -> counts.put(service.name(), service.rxBytes()));
-        assertEquals(Map.of("华为云（托管）", 20L, "未知", 20L, "YouTube", 10L), counts);
+        assertEquals(Map.of("华为云（托管）", 20_000L, "未知", 20_000L, "YouTube", 10_000L), counts);
 
         store.trafficRules().insert(TrafficRule.create(null, "ip", "124.70.116.90", "手动识别"));
         var customized = store.clientTraffic(from, to, ClientTraffic.Filters.from(Map.of()));
@@ -642,6 +816,12 @@ public class HistoryIntegrationTest {
     private Map<String, Object> event(String id, String category, String raw) {
         return Map.of("host_id", "r86s", "event_id", id, "observed_at", time.toString(),
                 "category", category, "severity", "info", "raw", raw, "source", "fixture");
+    }
+
+    private static Map<String, Object> sourced(Map<String, Object> event, String source) {
+        var changed = new HashMap<>(event);
+        changed.put("source", source);
+        return changed;
     }
 
     private Map<String, Object> sample() {

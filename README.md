@@ -4,7 +4,19 @@
 
 ## 准备 Oracle
 
-用现有 `blog` 用户连接 `ORCLPDB1`，在该用户下执行一次 [建表脚本](sql/oracle-schema.sql)。脚本建三个以 `R86S_` 开头的表和相应索引。把 `.env.example` 复制为 Compose 同目录的 `.env`，填写 Oracle 密码。密码存放在部署主机的 `.env` 中，建议文件权限设为 `600`。
+用现有 `blog` 用户连接 `ORCLPDB1`，在该用户下执行一次 [建表脚本](sql/oracle-schema-v2.sql)。脚本建五个以 `R86S_` 开头的表和相应索引：
+
+| 表 | 内容 |
+| --- | --- |
+| `R86S_BATCH` | 已导入的归档批次 |
+| `R86S_SAMPLE` | 每 30 秒一行的系统指标和 AWS 用量 |
+| `R86S_IF_COUNTER` | 每次采样时各网口的累计计数 |
+| `R86S_FLOW` | 按五分钟窗口汇总的设备流量 |
+| `R86S_LOG_EVENT` | 日志，不含 DNS 查询明细和 ttyd 保活日志 |
+
+要放进单独的表空间时，建表后先执行 [表空间脚本](sql/oracle-schema-v2-tablespace.sql)，再开始导入。脚本使用的表空间名为 `R86S_LOGS`。
+
+把 `.env.example` 复制为 Compose 同目录的 `.env`，填写 Oracle 密码。密码存放在部署主机的 `.env` 中，建议文件权限设为 `600`。
 
 构建并推送镜像后，在 R86S 的 Compose 目录执行：
 
@@ -15,9 +27,22 @@ docker compose logs --tail=50 r86s-monitor-api
 
 `R86S_IMPORT_SECONDS` 默认 30 秒，控制检查间隔。采集器通常每 5 分钟封存一批，达到封存体积阈值时会提前封存。Java 在批次确认到达 AWS 后导入它。刚发生的事件会在下一次已确认的批次入库后出现在历史查询里。
 
+### 从旧表升级
+
+旧版使用 `R86S_METRIC_SAMPLE`、`R86S_EVENT` 和 `R86S_INGEST_BATCH`，建表脚本是 [oracle-schema.sql](sql/oracle-schema.sql)。新表与它们并存，旧数据不会迁移，新表从切换后的批次开始积累。
+
+1. 执行新的建表脚本，不影响正在运行的旧版。
+2. 等 `batches/ready` 和 `batches/sent` 都清空后，停止 API 容器和采集器。
+3. 清空采集目录下的 `raw` 和 `metrics`。旧文件里的 ID 不在新表中，留下来不会被自动清理。不要删除 `state` 目录。
+4. 换成新镜像，启动 API 容器和采集器。
+
+删除旧表之前，换回旧镜像就能回退，但会缺少切换之后的数据。确认新版运行正常后再删除旧表。`R86S_TRAFFIC_RULE` 新旧版共用，不要删除。
+
 ## 批次确认与清理
 
-每批先检查本地 AWS 确认、压缩包 SHA-256、归档清单和各文件的校验和。Oracle 在同一事务里写入完整日志、30 秒指标和批次确认。按 `event_id` 和 `sample_id` 去重，`batch_id` 记录整批提交结果。暂时无法连接数据库时，后续轮询会重试。
+每批先检查本地 AWS 确认、压缩包 SHA-256、归档清单和各文件的校验和。Oracle 在同一事务里写入日志、30 秒指标、流量和批次确认。按 `event_id` 和 `sample_id` 去重，重复样本的流量不会再次计入，`batch_id` 记录整批提交结果。暂时无法连接数据库时，后续轮询会重试。
+
+未归类的 smartdns 日志和 ttyd 保活日志数量很大，不写入 Oracle，原文只保留在 AWS 归档中。识别为关键事件的日志不受影响，例如 smartdns 重启。
 
 数据库按记录时间保留 180 天，每小时检查一次。可用 `R86S_DB_RETENTION_DAYS` 调整。
 
@@ -26,12 +51,12 @@ docker compose logs --tail=50 r86s-monitor-api
 用下列查询确认 Oracle 已经接到批次：
 
 ```sql
-SELECT batch_id, event_count, sample_count
-FROM r86s_ingest_batch
+SELECT batch_id, event_count, stored_event_count, sample_count
+FROM r86s_batch
 ORDER BY imported_ms DESC FETCH FIRST 5 ROWS ONLY;
 ```
 
-验证批次后，把 Compose 的 `.env` 中 `R86S_PRUNE_LOCAL` 改为 `true`，再运行 `docker compose up -d` 应用。已封存包确认写入 Oracle 后清理。按日保存的 JSONL 还需满足 UTC 日期已经结束、至少 24 小时未写入，以及每条记录的 ID 均能在 Oracle 查到。遇到不完整、校验失败或缺少记录的文件时会保留该文件。
+验证批次后，把 Compose 的 `.env` 中 `R86S_PRUNE_LOCAL` 改为 `true`，再运行 `docker compose up -d` 应用。已封存包确认写入 Oracle 后清理。按日保存的 JSONL 还需满足 UTC 日期已经结束、至少 24 小时未写入，以及每条记录的 ID 均能在 Oracle 查到。没有入库的日志查不到 ID，改为要求当天的批次都已上传并导入。遇到不完整、校验失败或缺少记录的文件时会保留该文件。
 
 ## 查询接口
 
@@ -59,17 +84,19 @@ ORDER BY imported_ms DESC FETCH FIRST 5 ROWS ONLY;
 
 实时带宽读取 `latest-bandwidth.json`。采样缺失、超过 20 秒或接口没有可用窗口时返回 `503 bandwidth_unavailable`。此查询直接使用采集端缓存，与 Oracle 归档查询独立。
 
-设备流量查询使用已入库样本中的 `client_traffic`。设备 ID 优先使用 MAC，缺少 MAC 时使用客户端 IP。流量方向以客户端为准。内网互访的地区为 `internal`，可使用默认的 `region=all` 查询。地区总量应用范围、分流和设备筛选，设备选项应用范围、地区和分流筛选。趋势和目的地同时应用所有筛选条件。
+设备流量在导入时按 UTC 五分钟窗口汇总，来源是样本中的 `client_traffic`。`from` 或 `to` 落在窗口中间时，整个窗口都会计入。设备 ID 优先使用 MAC，缺少 MAC 时使用客户端 IP。流量方向以客户端为准。内网互访的地区为 `internal`，可使用默认的 `region=all` 查询。地区总量应用范围、分流和设备筛选，设备选项应用范围、地区和分流筛选。趋势和目的地同时应用所有筛选条件。
 
 设备流量接口要求 `Authorization: Bearer <token>`。在采集端状态目录放置 `client-traffic.token`，内容为 32 至 128 个 base64url 字符，可带结尾换行。令牌缺失、无效或不匹配时返回 `401 client_traffic_unauthorized`。
 
-在 `ORCLPDB1` 使用监控数据库账号 `BLOG` 执行一次 `sql/oracle-traffic-rules.sql`。服务识别和设备名统一存入 `R86S_TRAFFIC_RULE`，已有三张表无需修改。可在 Vigil 的规则管理页维护。规则接口使用同一个流量令牌，运行在受信局域网。数据库表尚未建立时，规则接口返回 `503 rules_schema_missing`，流量仍可使用内置服务分类和 GeoSite。
+在 `ORCLPDB1` 使用监控数据库账号 `BLOG` 执行一次 `sql/oracle-traffic-rules.sql`。服务识别和设备名统一存入 `R86S_TRAFFIC_RULE`，与监控历史表相互独立。可在 Vigil 的规则管理页维护。规则接口使用同一个流量令牌，运行在受信局域网。数据库表尚未建立时，规则接口返回 `503 rules_schema_missing`，流量仍可使用内置服务分类和 GeoSite。
 
 `ip` 匹配目标 IPv4 或 IPv6，`domain` 匹配域名及其子域，`exact` 只匹配完整域名。设备名称使用 `mac` 匹配设备 MAC，也可以用 `client_ip` 匹配客户端 IPv4 或 IPv6，例如没有 MAC 的 WireGuard 客户端。有两种匹配时优先使用 MAC 名称。规则编辑后会用于下一次查询，包括已入库历史。
 
 已有 `R86S_TRAFFIC_RULE` 的环境需使用 `BLOG` 在 `ORCLPDB1` 执行一次 `sql/oracle-client-ip-rules.sql`，再保存新的设备 IP 规则。已有规则继续保留；如果曾误建同一地址的「服务 IP」规则，可在规则管理页把原行编辑为「设备 IP」。
 
 五分钟窗口缺少采集样本时返回 `null`，有采集样本且筛选后没有流量时返回 `0`。质量字段报告有数据、有部分数据的样本数和缺测窗口数。设备列表最多 1,000 项，目的地摘要最多 250 项，列表限制在质量字段中标记。汇总总量始终包含符合当前筛选条件的所有有效记录。
+
+为了减少行数，同一设备在同一窗口、地区和分流下，不足 1 KB 的目的地会合并成一条，最大的目的地始终单独保留。合并的流量计入总量和设备，服务显示为「未知」，不出现在目的地列表中，此时 `destinationsTruncated` 为 `true`。在 AWS 归档的保留期内，仍可从归档中查到逐条明细。
 
 ## 日语词库接口
 
@@ -100,7 +127,7 @@ ja 日语词库应用通过 `/api/v1/ja/` 读写 `BLOG` 账号下的 `JA_WORD` �
 
 ## 更新 Vigil 所用的指标
 
-发布新镜像后，在 OpenWrt 上更新 `r86s-monitor-api`。现有 Oracle 表可继续使用。历史窗口从已保存的样本 JSON 取 1 分钟负载峰值 `load1Max` 和 Swap 已用峰值 `swapUsedMaxBytes`。只在对应样本包含原始值时返回统计，未配置 Swap 且读到零值时返回 0。
+发布新镜像后，在 OpenWrt 上更新 `r86s-monitor-api`。历史窗口返回 1 分钟负载峰值 `load1Max` 和 Swap 已用峰值 `swapUsedMaxBytes`。只在对应样本包含原始值时返回统计，未配置 Swap 且读到零值时返回 0。
 
 实时负载、CPU、I/O 等待、内存、Swap、温度、磁盘时延和连接跟踪使用最新采样。磁盘容量按实际挂载点提供，Vigil 使用文件系统标识去重。主要目录占用显示实际测量时间。
 

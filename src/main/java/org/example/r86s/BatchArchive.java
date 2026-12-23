@@ -181,5 +181,8 @@ final class BatchArchive {
     }
 
     record Batch(String id, String checksum, long sealedMs, List<Metric> metrics, List<Event> events) {
+        List<Event> storedEvents() {
+            return events.stream().filter(Event::stored).toList();
+        }
     }
 }

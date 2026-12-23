@@ -1,6 +1,7 @@
 package org.example.r86s;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.example.r86s.HistoryData.Metric;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -30,6 +31,8 @@ final class ClientTraffic {
     private static final int DEVICE_SERVICE_LIMIT = 1_000;
     private static final long WEEK_MS = 7 * 86_400_000L;
     private static final long HOUR_MS = 3_600_000L;
+    // Below this size per window, a destination only counts towards its client's totals.
+    private static final int MIN_TARGET_BYTES = 1_024;
 
     private ClientTraffic() {
     }
@@ -107,10 +110,91 @@ final class ClientTraffic {
 
     record AwsUsage(String from, String to, String state, Long rxBytes, Long txBytes, Long totalBytes,
                     int coveredSamples, int partialSamples, int counterSamples, int estimatedSamples) {
+        static AwsUsage of(long from, long to, long rx, long tx, int covered, int partial, int estimated, int windows) {
+            boolean available = covered > 0;
+            long expected = (HistoryData.windowStart(to - 1) - HistoryData.windowStart(from)) / HistoryData.WINDOW_MS + 1;
+            String state = !available ? "unavailable" : partial > 0 || windows < expected ? "partial" : "available";
+            return new AwsUsage(HistoryData.iso(from), HistoryData.iso(to), state,
+                    available ? rx : null, available ? tx : null, available ? Math.addExact(rx, tx) : null,
+                    covered, partial, covered - estimated, estimated);
+        }
     }
 
     record Quality(int coveredSamples, int partialSamples, int missingWindows, boolean devicesTruncated,
                    boolean destinationsTruncated, boolean deviceServicesTruncated) {
+    }
+
+    /** Traffic of one archived sample. The flow state is null when the sample has no usable flow list. */
+    record Sample(Integer flowState, String proxySource, Long proxyRx, Long proxyTx, List<Flow> flows) {
+        static Sample from(JsonNode document, JsonNode proxy) {
+            boolean usable = SAMPLE_STATES.contains(document.path("state").asText()) && document.path("flows").isArray();
+            boolean partial = "partial".equals(document.path("state").asText()) || document.path("partial").asBoolean();
+            List<Flow> flows = new ArrayList<>();
+            if (usable) {
+                for (JsonNode row : document.path("flows")) {
+                    Flow flow = Flow.from(row);
+                    if (flow == null) {
+                        partial = true;
+                    } else {
+                        flows.add(flow);
+                    }
+                }
+            }
+            Integer flowState = usable ? partial ? 1 : 0 : null;
+
+            Long rx = JsonValues.integer(proxy.path("rx_bytes"));
+            Long tx = JsonValues.integer(proxy.path("tx_bytes"));
+            if (rx != null && tx != null && rx >= 0 && tx >= 0) {
+                String source = proxy.path("partial").asBoolean() ? "counter_partial" : "counter";
+                return new Sample(flowState, source, rx, tx, flows);
+            }
+            if (!usable) {
+                return new Sample(null, null, null, null, flows);
+            }
+            var estimate = new Bytes();
+            flows.stream().filter(Flow::viaAws).forEach(estimate::add);
+            return new Sample(flowState, "estimate", estimate.rx, estimate.tx, flows);
+        }
+    }
+
+    record WindowFlow(long window, Flow flow) {
+    }
+
+    /**
+     * Sums the flows of new samples per five-minute window. A client always keeps its largest destination per region
+     * and route. Its remaining small destinations are merged into one flow without a destination.
+     */
+    static List<WindowFlow> summarize(List<Metric> samples) {
+        Map<WindowFlow, Bytes> destinations = new LinkedHashMap<>();
+        for (Metric sample : samples) {
+            long window = HistoryData.windowStart(sample.time());
+            for (Flow flow : sample.traffic().flows()) {
+                destinations.computeIfAbsent(new WindowFlow(window, flow.withBytes(0, 0)), ignored -> new Bytes()).add(flow);
+            }
+        }
+        Map<WindowFlow, List<Flow>> clients = new LinkedHashMap<>();
+        destinations.forEach((row, bytes) -> clients
+                .computeIfAbsent(new WindowFlow(row.window(), row.flow().withoutDestination()), ignored -> new ArrayList<>())
+                .add(row.flow().withBytes(bytes.rx, bytes.tx)));
+
+        List<WindowFlow> rows = new ArrayList<>();
+        clients.forEach((client, flows) -> {
+            flows.sort(Comparator.comparingDouble(Flow::rank).reversed());
+            int kept = 1;
+            while (kept < flows.size() && flows.get(kept).rank() >= MIN_TARGET_BYTES) {
+                kept++;
+            }
+            if (flows.size() - kept < 2) {
+                kept = flows.size();
+            }
+            flows.subList(0, kept).forEach(flow -> rows.add(new WindowFlow(client.window(), flow)));
+            if (kept < flows.size()) {
+                var rest = new Bytes();
+                flows.subList(kept, flows.size()).forEach(rest::add);
+                rows.add(new WindowFlow(client.window(), client.flow().withBytes(rest.rx, rest.tx)));
+            }
+        });
+        return rows;
     }
 
     static final class Accumulator {
@@ -143,29 +227,14 @@ final class ClientTraffic {
             regions.forEach(region -> totals.put(region, new Bytes()));
         }
 
-        void accept(long time, JsonNode document) {
-            if (!usableSample(document)) {
-                return;
-            }
-
-            coveredSamples++;
-            Bucket window = windows.computeIfAbsent(windowStart(time), ignored -> new Bucket());
-            window.samples++;
-            boolean partial = partialSample(document);
-            for (JsonNode entry : document.path("flows")) {
-                Flow flow = Flow.from(entry);
-                if (flow == null) {
-                    partial = true;
-                } else if (filter.scope().equals(flow.scope())) {
-                    include(flow, window);
-                }
-            }
-            if (partial) {
-                partialSamples++;
-            }
+        void addSamples(long window, int samples, int partial) {
+            coveredSamples += samples;
+            partialSamples += partial;
+            windows.computeIfAbsent(windowStart(window), ignored -> new Bucket()).samples += samples;
         }
 
-        private void include(Flow flow, Bucket window) {
+        /** Adds one client's traffic in a window. Pass the latest window first, because it names the device. */
+        void addClient(long window, Flow flow) {
             boolean routeMatches = filter.includesRoute(flow);
             boolean regionMatches = filter.includesRegion(flow);
             boolean deviceMatches = filter.includesDevice(flow);
@@ -191,19 +260,32 @@ final class ClientTraffic {
                     devicesTruncated = true;
                 }
             }
-            if (deviceMatches && regionMatches && routeMatches && filter.includesCategory(flow)) {
-                window.bytes.add(flow);
-                includeService(flow);
-                Bytes destination = destinations.get(flow.target());
-                if (destination == null && destinations.size() < TRACKED_DESTINATION_LIMIT) {
-                    destination = new Bytes();
-                    destinations.put(flow.target(), destination);
-                }
-                if (destination == null) {
-                    destinationsTruncated = true;
-                } else {
-                    destination.add(flow);
-                }
+            Bucket trend = windows.get(windowStart(window));
+            if (trend != null && deviceMatches && regionMatches && routeMatches && filter.includesCategory(flow)) {
+                trend.bytes.add(flow);
+            }
+        }
+
+        /** Adds one client's traffic to a destination over the whole range. Pass the largest first. */
+        void addDestination(Flow flow) {
+            if (!filter.includesDevice(flow) || !filter.includesRegion(flow) || !filter.includesRoute(flow)
+                    || !filter.includesCategory(flow)) {
+                return;
+            }
+            includeService(flow);
+            if (flow.target().ip() == null) {
+                destinationsTruncated = true;
+                return;
+            }
+            Bytes destination = destinations.get(flow.target());
+            if (destination == null && destinations.size() < TRACKED_DESTINATION_LIMIT) {
+                destination = new Bytes();
+                destinations.put(flow.target(), destination);
+            }
+            if (destination == null) {
+                destinationsTruncated = true;
+            } else {
+                destination.add(flow);
             }
         }
 
@@ -223,6 +305,10 @@ final class ClientTraffic {
                 return;
             }
             device.add(flow);
+            if (target.ip() == null) {
+                device.targetIpsTruncated = true;
+                return;
+            }
             if (device.targets.size() < 12) {
                 device.targets.add(target.ip() + (target.name() == null ? "" : " · " + target.name()));
             }
@@ -300,79 +386,14 @@ final class ClientTraffic {
         }
     }
 
-    static final class AwsAccumulator {
-        private final long from;
-        private final long to;
-        private final Bytes bytes = new Bytes();
-        private final Set<Long> windows = new java.util.HashSet<>();
-        private int coveredSamples;
-        private int partialSamples;
-        private int counterSamples;
-        private int estimatedSamples;
-
-        AwsAccumulator(long from, long to) {
-            this.from = from;
-            this.to = to;
-        }
-
-        void accept(long time, JsonNode document, JsonNode proxy) {
-            if (proxy != null && proxy.isObject()) {
-                Long rx = JsonValues.integer(proxy.path("rx_bytes"));
-                Long tx = JsonValues.integer(proxy.path("tx_bytes"));
-                if (rx != null && tx != null && rx >= 0 && tx >= 0) {
-                    windows.add(HistoryData.windowStart(time));
-                    coveredSamples++;
-                    counterSamples++;
-                    if (proxy.path("partial").asBoolean()) partialSamples++;
-                    bytes.add(rx, tx);
-                    return;
-                }
-            }
-            if (!usableSample(document)) {
-                return;
-            }
-            windows.add(HistoryData.windowStart(time));
-            coveredSamples++;
-            estimatedSamples++;
-            partialSamples++;
-            for (JsonNode node : document.path("flows")) {
-                if ("proxy".equals(node.path("route").asText())) {
-                    Flow flow = Flow.from(node);
-                    if (flow != null && flow.viaAws()) {
-                        bytes.add(flow);
-                    }
-                }
-            }
-        }
-
-        AwsUsage result() {
-            boolean available = coveredSamples > 0;
-            long expected = (HistoryData.windowStart(to - 1) - HistoryData.windowStart(from)) / HistoryData.WINDOW_MS + 1;
-            String state = !available ? "unavailable" : partialSamples > 0 || windows.size() < expected ? "partial" : "available";
-            return new AwsUsage(HistoryData.iso(from), HistoryData.iso(to), state,
-                    available ? bytes.rx : null, available ? bytes.tx : null,
-                    available ? Math.addExact(bytes.rx, bytes.tx) : null, coveredSamples, partialSamples,
-                    counterSamples, estimatedSamples);
-        }
-    }
-
-    private static boolean usableSample(JsonNode document) {
-        return document != null && document.isObject() && SAMPLE_STATES.contains(document.path("state").asText())
-                && document.path("flows").isArray();
-    }
-
-    private static boolean partialSample(JsonNode document) {
-        return "partial".equals(document.path("state").asText()) || document.path("partial").asBoolean();
-    }
-
     private record ServiceKey(String id, String name) {
     }
 
-    private record Target(String ip, Integer port, String name, String nameSource, String protocol, String region, String route) {
+    record Target(String ip, Integer port, String name, String nameSource, String protocol, String region, String route) {
     }
 
-    private record Flow(String scope, String clientIp, String clientMac, String clientHostname, Target target,
-                        long rx, long tx) {
+    record Flow(String scope, String clientIp, String clientMac, String clientHostname, Target target,
+                long rx, long tx) {
         static Flow from(JsonNode row) {
             String scope = row.path("scope").asText();
             String clientIp = ip(row.path("client_ip").textValue());
@@ -407,6 +428,19 @@ final class ClientTraffic {
             String clientHostname = hostname(row.path("client_hostname").textValue());
             return new Flow(scope, clientIp, clientMac, clientHostname,
                     new Target(targetIp, port, name, nameSource, protocol, region, route), rx, tx);
+        }
+
+        Flow withBytes(long rx, long tx) {
+            return new Flow(scope, clientIp, clientMac, clientHostname, target, rx, tx);
+        }
+
+        Flow withoutDestination() {
+            return new Flow(scope, clientIp, clientMac, clientHostname,
+                    new Target(null, null, null, null, null, target.region(), target.route()), 0, 0);
+        }
+
+        double rank() {
+            return (double) rx + tx;
         }
 
         String clientId() {
@@ -467,7 +501,7 @@ final class ClientTraffic {
     }
 
     private static final class DeviceBytes {
-        private String ip;
+        private final String ip;
         private final String mac;
         private final boolean router;
         private String hostname;
@@ -483,8 +517,7 @@ final class ClientTraffic {
         }
 
         void add(Flow flow) {
-            ip = flow.clientIp();
-            if (flow.clientHostname() != null) {
+            if (hostname == null) {
                 hostname = flow.clientHostname();
             }
             bytes.add(flow);

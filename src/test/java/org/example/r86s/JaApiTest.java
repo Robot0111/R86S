@@ -51,7 +51,7 @@ class JaApiTest {
                 if (!command.strip().replaceAll("(?m)^--.*$", "").isBlank()) statement.execute(command);
             }
         }
-        var store = new HistoryStore(database, "r86s", JSON, root.resolve("state"), "");
+        var store = new HistoryStore(database, "r86s", JSON, root.resolve("state"));
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/v1/", new MonitorApi(JSON, new StatusReader(root.resolve("state"), JSON), store)::handle);
         server.start();

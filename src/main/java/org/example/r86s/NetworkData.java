@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -134,7 +135,19 @@ final class NetworkData {
         return "interface";
     }
 
-    static Counter counter(String name, long time, JsonNode link, String bootId) {
+    /** Counters of one sample that traffic history can use. */
+    static Map<String, Counter> counters(long time, JsonNode network, String bootId) {
+        var counters = new LinkedHashMap<String, Counter>();
+        for (var entry : network.properties()) {
+            Counter counter = validName(entry.getKey()) ? counter(entry.getKey(), time, entry.getValue(), bootId) : null;
+            if (counter != null) {
+                counters.put(entry.getKey(), counter);
+            }
+        }
+        return counters;
+    }
+
+    private static Counter counter(String name, long time, JsonNode link, String bootId) {
         if (!link.isObject() || bootId == null || bootId.isBlank() || iptv(name, link)
                 || (name.startsWith("forwarded:") && !forwarded(name, link))) {
             return null;
@@ -144,7 +157,7 @@ final class NetworkData {
         if (rx == null || tx == null) {
             return null;
         }
-        return new Counter(time, bootId, link.path("counter_id").textValue(),
+        return new Counter(time, bootId, HistoryData.shorten(link.path("counter_id").textValue(), 512),
                 nonnegative(link.path("ifindex")), rx, tx);
     }
 

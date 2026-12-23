@@ -25,7 +25,18 @@ final class EventClassifier {
             "no address available|no addresses available|address pool.*exhaust|failed to (?:send|resolve|bind)|"
             + "no servers found|upstream.*(?:error|timeout|failed)|dhcp packet received");
 
+    private static final Pattern TTYD_KEEPALIVE = Pattern.compile(" ttyd\\[\\d+]: .*\\blws_\\w+: ");
+
     private EventClassifier() {
+    }
+
+    /** DNS query details and ttyd keep-alive messages stay in the AWS archive, unless they were classified. */
+    static boolean stored(String type, String source, String raw) {
+        if (type != null || source == null || raw == null) {
+            return true;
+        }
+        return !source.startsWith("app:smartdns.log")
+                && !("system".equals(source) && TTYD_KEEPALIVE.matcher(raw).find());
     }
 
     static String type(String category, String severity, String raw) {
