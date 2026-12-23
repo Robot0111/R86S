@@ -34,7 +34,7 @@ docker compose logs --tail=50 r86s-monitor-api
 1. 执行新的建表脚本，不影响正在运行的旧版。
 2. 等 `batches/ready` 和 `batches/sent` 都清空后，停止 API 容器和采集器。
 3. 清空采集目录下的 `raw` 和 `metrics`。旧文件里的 ID 不在新表中，留下来不会被自动清理。不要删除 `state` 目录。
-4. 换成新镜像，启动 API 容器和采集器。
+4. 按 [compose.yaml](compose.yaml) 更新部署文件，换成新镜像，启动 API 容器和采集器。新版多了 `batches/building` 和 `batches/ready` 两个只读挂载。
 
 删除旧表之前，换回旧镜像就能回退，但会缺少切换之后的数据。确认新版运行正常后再删除旧表。`R86S_TRAFFIC_RULE` 新旧版共用，不要删除。
 
@@ -56,7 +56,7 @@ FROM r86s_batch
 ORDER BY imported_ms DESC FETCH FIRST 5 ROWS ONLY;
 ```
 
-验证批次后，把 Compose 的 `.env` 中 `R86S_PRUNE_LOCAL` 改为 `true`，再运行 `docker compose up -d` 应用。已封存包确认写入 Oracle 后清理。按日保存的 JSONL 还需满足 UTC 日期已经结束、至少 24 小时未写入，以及每条记录的 ID 均能在 Oracle 查到。没有入库的日志查不到 ID，改为要求当天的批次都已上传并导入。遇到不完整、校验失败或缺少记录的文件时会保留该文件。
+验证批次后，把 Compose 的 `.env` 中 `R86S_PRUNE_LOCAL` 改为 `true`，再运行 `docker compose up -d` 应用。已封存包确认写入 Oracle 后清理。按日保存的 JSONL 还需满足 UTC 日期已经结束、至少 24 小时未写入，以及每条记录的 ID 均能在 Oracle 查到。没有入库的日志查不到 ID，改为要求当天的批次都已上传并导入，所以容器需要能看到 `batches/building` 和 `batches/ready`。遇到不完整、校验失败或缺少记录的文件时会保留该文件。
 
 ## 查询接口
 

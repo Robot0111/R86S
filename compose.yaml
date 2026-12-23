@@ -1,6 +1,6 @@
 services:
   r86s-monitor-api:
-    image: luql11/r86s:1.0-SNAPSHOT
+    image: luql11/r86s:1.1.0
     container_name: r86s-monitor-api
     pull_policy: always
     restart: unless-stopped
@@ -27,6 +27,18 @@ services:
       - type: bind
         source: /fourT/openwrt-monitor/state
         target: /monitor/state
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /fourT/openwrt-monitor/batches/building
+        target: /monitor/batches/building
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /fourT/openwrt-monitor/batches/ready
+        target: /monitor/batches/ready
         read_only: true
         bind:
           create_host_path: false
