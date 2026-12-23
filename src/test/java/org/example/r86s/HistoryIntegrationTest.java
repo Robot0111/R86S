@@ -11,6 +11,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,15 +22,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -197,6 +201,35 @@ public class HistoryIntegrationTest {
             assertEquals(2, rows("r86s_flow"));
             store.expireHistory(connection, time.plus(Duration.ofMinutes(5)).toEpochMilli());
             assertEquals(1, rows("r86s_flow"));
+        }
+    }
+
+    @Test
+    void longExpiryBacklogIsClearedInStepsThatKeepTheirProgress() throws Exception {
+        var samples = new ArrayList<Map<String, Object>>();
+        for (int hours : new int[]{0, 1, 2, 50, 72}) {
+            samples.add(trafficSample(time.plus(Duration.ofHours(hours)), samples.size(), "boot-a", "counter-a", 100, 40));
+        }
+        batch(FIRST, List.of(), samples, true);
+        importer(false).importOnce();
+        long cutoff = time.plus(Duration.ofHours(72)).toEpochMilli();
+        try (var connection = store.connect()) {
+            connection.setAutoCommit(false);
+            var commits = new AtomicInteger();
+            var interrupted = (Connection) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[]{Connection.class}, (proxy, method, arguments) -> {
+                        if ("commit".equals(method.getName()) && commits.incrementAndGet() > 2) {
+                            throw new SQLException("Read timed out");
+                        }
+                        return method.invoke(connection, arguments);
+                    });
+            assertThrows(SQLException.class, () -> store.expireHistory(interrupted, cutoff));
+            assertEquals(3, rows("r86s_if_counter"));
+            assertEquals(5, rows("r86s_sample"));
+
+            store.expireHistory(connection, cutoff);
+            assertEquals(1, rows("r86s_if_counter"));
+            assertEquals(1, rows("r86s_sample"));
         }
     }
 

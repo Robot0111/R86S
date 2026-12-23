@@ -32,6 +32,7 @@ final class HistoryStore {
     private static final int JDBC_GROUP_SIZE = 256;
     private static final int DIRECT_JSON_BYTES = 3900;
     private static final int FETCH_ROWS = 1_000;
+    private static final long EXPIRE_STEP_MS = 3_600_000L;
     private static final String INSERT_SAMPLE = """
             MERGE INTO r86s_sample d
             USING (SELECT CAST(? AS VARCHAR2(128)) host_id, CAST(? AS VARCHAR2(32)) sample_id FROM dual) s
@@ -226,27 +227,45 @@ final class HistoryStore {
         return missing.isEmpty();
     }
 
+    /**
+     * Deletes expired rows an hour at a time and commits each step. After a long outage, a single statement would
+     * exceed the read timeout and never make progress.
+     */
     void expireHistory(Connection connection, long cutoff) throws SQLException {
-        try {
-            // Keep a window's flows until all of its samples have expired.
-            deleteOlder(connection, "DELETE FROM r86s_flow WHERE host_id = ? AND window_ms < ?",
-                    HistoryData.windowStart(cutoff));
-            deleteOlder(connection, "DELETE FROM r86s_if_counter WHERE host_id = ? AND sampled_ms < ?", cutoff);
-            deleteOlder(connection, "DELETE FROM r86s_sample WHERE host_id = ? AND sampled_ms < ?", cutoff);
-            deleteOlder(connection, "DELETE FROM r86s_log_event WHERE host_id = ? AND observed_ms < ?", cutoff);
-            deleteOlder(connection, "DELETE FROM r86s_batch WHERE host_id = ? AND sealed_ms < ?", cutoff);
-            connection.commit();
+        // Keep a window's flows until all of its samples have expired.
+        deleteOlder(connection, "r86s_flow", "window_ms", HistoryData.windowStart(cutoff));
+        deleteOlder(connection, "r86s_if_counter", "sampled_ms", cutoff);
+        deleteOlder(connection, "r86s_sample", "sampled_ms", cutoff);
+        deleteOlder(connection, "r86s_log_event", "observed_ms", cutoff);
+        deleteOlder(connection, "r86s_batch", "sealed_ms", cutoff);
+    }
+
+    private void deleteOlder(Connection connection, String table, String time, long cutoff) throws SQLException {
+        String rows = " FROM " + table + " WHERE host_id = ? AND " + time;
+        try (PreparedStatement oldest = connection.prepareStatement("SELECT MIN(" + time + ")" + rows + " < ?");
+             PreparedStatement delete = connection.prepareStatement("DELETE" + rows + " >= ? AND " + time + " < ?")) {
+            oldest.setString(1, host);
+            oldest.setLong(2, cutoff);
+            long from;
+            try (ResultSet row = oldest.executeQuery()) {
+                row.next();
+                from = row.getLong(1);
+                if (row.wasNull()) {
+                    return;
+                }
+            }
+            delete.setString(1, host);
+            while (from < cutoff) {
+                long to = Math.min(from + EXPIRE_STEP_MS, cutoff);
+                delete.setLong(2, from);
+                delete.setLong(3, to);
+                delete.executeUpdate();
+                connection.commit();
+                from = to;
+            }
         } catch (SQLException e) {
             rollback(connection, e);
             throw e;
-        }
-    }
-
-    private void deleteOlder(Connection connection, String query, long cutoff) throws SQLException {
-        try (PreparedStatement sql = connection.prepareStatement(query)) {
-            sql.setString(1, host);
-            sql.setLong(2, cutoff);
-            sql.executeUpdate();
         }
     }
 
